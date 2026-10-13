@@ -196,13 +196,13 @@ class AutoHandoff
 	protected isDedup( role : string, content : string ) : boolean
 	{
 		const last = this.messages[ this.messages.length - 1 ] ;
-		return ( !! last && last.role === role && last.content === content ) ;
+		return ( !! last && last.role == role && last.content == content ) ;
 	}
 
 	// True if message is the injected <handoff-resume> (skip re-capture)
 	protected isHandoffResume( msg : MessageLike ) : boolean
 	{
-		return ( msg.info.role === "user" && msg.info.id === "handoff-resume" ) ;
+		return ( msg.info.role == "user" && msg.info.id == "handoff-resume" ) ;
 	}
 
 	// True if message id already tracked in seenMessageIds
@@ -215,7 +215,7 @@ class AutoHandoff
 	// to a compaction checkpoint (summary message) — state, not conversation
 	protected isRuntime( p : { type : string; synthetic? : boolean; ignored? : boolean }, info : { summary? : boolean } ) : boolean
 	{
-		const is = ( info.summary === true || p.type != "text" || p.synthetic == true || p.ignored == true ) ;
+		const is = ( info.summary == true || p.type != "text" || p.synthetic == true || p.ignored == true ) ;
 
 		if ( is )
 			log( LOG_LEVEL.DEBUG, `Runtime part: type=${p.type} synthetic=${p.synthetic} ignored=${p.ignored} summary=${info.summary}` ) ;
@@ -248,6 +248,7 @@ class AutoHandoff
 	{
 		const lines = content.split( "\n" ) ;
 		const entries : MessageEntry[] = [] ;
+
 		let current : MessageEntry | null = null ;
 
 		for ( const line of lines )
@@ -446,7 +447,7 @@ class AutoHandoff
 	// Inject pending handoff as synthetic <handoff-resume> user message
 	protected injectHandoff( output : { messages? : MessageLike[] } ) : boolean
 	{
-		if ( this.pendingHandoff === null ) return false ;
+		if ( this.pendingHandoff == null ) return false ;
 
 		const injection = this.buildInjection( this.pendingHandoff ) ;
 
@@ -458,7 +459,7 @@ class AutoHandoff
 
 		log( LOG_LEVEL.INFO, `Handoff injected: ${this.pendingHandoff.length} messages, ${injection.length} bytes` ) ;
 
-		if ( this.config.log_level === "debug" )
+		if ( this.config.log_level == "debug" )
 		{
 			writeFileSync( join( this.projectDir, "handoff-resume.txt" ), injection ) ;
 			log( LOG_LEVEL.DEBUG, `handoff-resume.txt written` ) ;
