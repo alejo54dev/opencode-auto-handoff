@@ -2,13 +2,13 @@
 *	auto-handoff.ts
 *
 *	OpenCode plugin — periodic + exit handoff writer, startup handoff reader.
-*	Circular buffer (window_size) writes .handoff/<timestamp>.md on cycle (if save_periodic) and on session exit.
+*	Windowed buffer (window_size) writes .handoff/<timestamp>-<session>.md on cycle (if save_periodic) and on session exit.
 *	Loads handoffs on startup. No keywords, no database.
 *
 *	Install: cp auto-handoff.ts ~/.config/opencode/plugins/auto-handoff.ts
 *	Config:  ~/.config/opencode/auto-handoff.jsonc
 *	Log:     ~/.config/opencode/auto-handoff.log
-*	Output: <project>/.handoff/<timestamp>.md
+*	Output: <project>/.handoff/<timestamp>-<session>.md
 *
 *	@example ~/.config/opencode/auto-handoff.jsonc
 *	{

@@ -24,7 +24,7 @@
 
 The handoff speaks the same language as the model. What the model writes, another model reads. No translation, no loss.
 
-On load, it recovers only the conversation — no headers, no metadata, no junk. Just pure chat back into context.
+On load, the parser drops the file headers and metadata and keeps only the conversation lines (`- [user] …`, `- [assistant] …`). Those lines are then wrapped in a `<handoff-resume>` block that carries the recent conversation plus instructions for the model to synthesize a handoff summary.
 
 ## 🔄 How it works
 
@@ -37,7 +37,7 @@ The plugin registers two v2 session hooks and one process listener:
 | `process.once("exit")` | Writes every buffered session on process exit (unless already disposed). |
 | cleanup (`dispose`) | Disposes both hook registrations, writes every buffered session if `save_on_exit`, removes the exit listener. Idempotent. |
 
-1. **Injection (once, first turn):** if `load_on_start` is true and handoff files exist, the last `max_load_files` files are parsed and trimmed to the last `window_size` messages, then `injectHandoff()` unshifts a `<handoff-resume>` user message into `event.messages`. Only the first session to run a request consumes it.
+1. **Injection (once, first turn):** if `load_on_start` is true and handoff files exist, the last `max_load_files` files are parsed and trimmed to the last `window_size` messages, then `injectHandoff()` unshifts a `<handoff-resume>` user message into `event.messages`. That message contains the conversation plus a prompt asking the model to synthesize a handoff summary. Only the first session to run a request consumes it.
 2. **Capture (every turn):** iterates `event.messages`, skips non-user/assistant roles, non-text parts and the injected resume, deduplicates per session (message id + consecutive role/content), sanitizes tags, and pushes clean text to that session's buffer.
 3. **Periodic write (if `save_periodic: true`):** when a session buffer reaches `window_size`, writes `.handoff/<timestamp>-<session>.md` and flushes that session's buffer. With `save_periodic: false` the buffer is trimmed to the newest `window_size` entries instead.
 4. **Idle backfill:** reads the session's last stored message through `ctx.session.context()` and appends it when it has text and is not a duplicate of the last buffered message. It never writes a file by itself.
@@ -156,7 +156,7 @@ Reasons: `periodic`, `evicted`, `exit`, `dispose`. In `debug` mode the plugin al
 
 ## 📝 Output format
 
-Each handoff is a `.md` file in `.handoff/<timestamp>-<session>.md`. The timestamp is `YYYY-MM-DD-HHMMSSmmm` and the suffix is the last 8 alphanumeric characters of the session id, so concurrent sessions never collide. A same-millisecond write gets a `-1`, `-2`, … suffix.
+Each handoff is a `.md` file in `.handoff/<timestamp>-<session>.md`. The timestamp is `YYYY-MM-DD-HHMMSSmmm` and the suffix is the last 8 alphanumeric characters of the session id, which normally gives concurrent sessions distinct names. If a name already exists (same session, same millisecond), the write uses `-1`, `-2`, … instead of overwriting.
 
 ```markdown
 # Handoff — 2026-07-03-152700123
