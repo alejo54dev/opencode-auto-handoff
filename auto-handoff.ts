@@ -23,7 +23,7 @@
 *	}
 *
 *	@name auto-handoff plugin.
-*	@version 1.1.25
+*	@version 1.1.26
 *	@author Alejandro Carraretto
 *	@assistant MiniMax-M3
 *	@license AGPL-3.0
@@ -78,9 +78,8 @@ const FILTER_PATTERNS =
 // Identity of the synthetic resume message injected into the request context
 const RESUME_ID = "handoff-resume" ;
 
-// Per-session memory bounds: active sessions kept, sessions backfilled on dispose
+// Per-session memory bound: active sessions kept in the capture map
 const MAX_SESSIONS = 64 ;
-const MAX_BACKFILL = 8 ;
 
 // ─── Interfaces ────────────────────────────────────────────────────────────
 
@@ -186,7 +185,6 @@ function log( level : number, message : string ) : void
 class AutoHandoff
 {
 	private config     : Config ;
-	private projectDir : string ;
 	private handoffDir : string ;
 	private client     : Context[ "session" ] ;
 
@@ -201,7 +199,6 @@ class AutoHandoff
 	constructor( config : Config, projectDir : string, client : Context[ "session" ] )
 	{
 		this.config     = config ;
-		this.projectDir = projectDir ;
 		this.handoffDir = join( projectDir, ".handoff" ) ;
 		this.client     = client ;
 
@@ -222,7 +219,7 @@ class AutoHandoff
 			state = { messages : [], seen : new Set(), lastActive : Date.now() } ;
 			this.sessions.set( sessionID, state ) ;
 
-			while ( this.sessions.size > MAX_SESSIONS )
+			if ( this.sessions.size > MAX_SESSIONS )
 			{
 				let oldestID : string | null = null ;
 				let oldestAt = Infinity ;
@@ -237,12 +234,7 @@ class AutoHandoff
 					}
 				}
 
-				if ( ! oldestID ) break ;
-
-				const before = this.sessions.size ;
-				this.evict( oldestID ) ;
-
-				if ( this.sessions.size >= before ) break ;
+				if ( oldestID ) this.evict( oldestID ) ;
 			}
 		}
 
@@ -250,20 +242,14 @@ class AutoHandoff
 		return state ;
 	}
 
-	// Drop a session state; persist its buffer first when save_on_exit is on.
-	// If that write fails the state is kept so dispose can retry.
+	// Drop a session state. Persist its buffer first when save_on_exit is on;
+	// a failed write is logged by writeHandoff and the state is dropped anyway.
 	protected evict( sessionID : string ) : void
 	{
 		const state = this.sessions.get( sessionID ) ;
 
-		if ( ! state ) return ;
-
-		if ( state.messages.length && this.config.save_on_exit )
-		{
-			const written = this.writeHandoff( `evicted (${ state.messages.length } messages)`, state.messages, sessionID ) ;
-
-			if ( ! written ) return ;
-		}
+		if ( state?.messages.length && this.config.save_on_exit )
+			this.writeHandoff( `evicted (${ state.messages.length } messages)`, state.messages, sessionID ) ;
 
 		this.sessions.delete( sessionID ) ;
 	}
@@ -545,7 +531,7 @@ class AutoHandoff
 		}
 	}
 
-	// Fetch the latest conversation message through the session context for dispose
+	// Fetch the latest conversation message through the session context (idle backfill)
 	protected async fetchLastMessage( sessionID : string ) : Promise<MessageEntry | null>
 	{
 		try
@@ -664,8 +650,27 @@ class AutoHandoff
 		}
 	}
 
-	// Cleanup: backfill the most recent sessions, write handoffs, remove listener
-	public async dispose() : Promise<void>
+	// Session finished model work: backfill its last message into its buffer
+	public async handleIdle( sessionID : string ) : Promise<void>
+	{
+		if ( this.disposed || ! sessionID ) return ;
+
+		try
+		{
+			const state = this.stateFor( sessionID ) ;
+			const last  = await this.fetchLastMessage( sessionID ) ;
+
+			if ( last && ! this.isDedup( state, last.role, last.content ) )
+				state.messages.push( last ) ;
+		}
+		catch ( err )
+		{
+			log( LOG_LEVEL.ERROR, `idle backfill: ${( err as Error ).message}` ) ;
+		}
+	}
+
+	// Cleanup: write every buffered session, remove the exit listener
+	public dispose() : void
 	{
 		if ( this.disposed ) return ;
 
@@ -674,22 +679,6 @@ class AutoHandoff
 
 		if ( this.config.save_on_exit )
 		{
-			const recent = [ ...this.sessions.entries() ]
-				.sort( ( a, b ) => b[ 1 ].lastActive - a[ 1 ].lastActive )
-				.slice( 0, MAX_BACKFILL ) ;
-
-			for ( const [ sessionID, state ] of recent )
-			{
-				try
-				{
-					const last = await this.fetchLastMessage( sessionID ) ;
-
-					if ( last && ! this.isDedup( state, last.role, last.content ) )
-						state.messages.push( last ) ;
-				}
-				catch { /* non-fatal */ }
-			}
-
 			for ( const [ sessionID, state ] of this.sessions )
 			{
 				try
@@ -713,7 +702,7 @@ class AutoHandoff
 // Plugin factory: load config, build AutoHandoff, register hooks
 export default Plugin.define( {
 	id : "auto-handoff" ,
-	async setup( ctx : Context ) : Promise< () => Promise< void > >
+	async setup( ctx : Context ) : Promise< () => void >
 	{
 		const opts = loadConfig() ;
 
@@ -731,6 +720,8 @@ export default Plugin.define( {
 		{
 			ah.transform( event.sessionID, event as unknown as { messages : MessageLike[] } ) ;
 		} ) ;
+
+		await ctx.session.hook( "experimental.idle" , ( event ) => ah.handleIdle( event.sessionID ) ) ;
 
 		return () => ah.dispose() ;
 	}

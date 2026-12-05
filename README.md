@@ -1,6 +1,6 @@
 # Auto Handoff — (your session is safe)
 
-![Version](https://img.shields.io/badge/version-1.1.25-blue)
+![Version](https://img.shields.io/badge/version-1.1.26-blue)
 ![License](https://img.shields.io/badge/license-AGPL%203.0-blue)
 ![OpenCode v2](https://img.shields.io/badge/OpenCode-v2-purple)
 
@@ -30,7 +30,7 @@ The plugin registers the v2 `session.hook("context")` hook for both handoff inje
 2. **Capture (every turn):** iterates `output.messages`, deduplicates per session via its own seen set + `isDedup`, extracts clean text, pushes to that session's circular buffer.
 3. **Periodic write (if `save_periodic: true`):** when a session buffer reaches `window_size`, writes a `.handoff/<timestamp>-<session>.md` file, then flushes that session's buffer. With `save_periodic: false` the buffer keeps only the newest `window_size` entries.
 
-On startup, `.handoff/*.md` files are parsed via `parseFeedback()` into `pendingHandoff`. On exit/dispose every buffered session is saved, the most recent sessions are backfilled with their last message, and files rotate (FIFO, `max_stored_files`).
+On startup, `.handoff/*.md` files are parsed via `parseFeedback()` into `pendingHandoff`. When a session goes idle, its last message is backfilled into that session's buffer (`experimental.idle`). On exit/dispose every buffered session is saved and files rotate (FIFO, `max_stored_files`).
 
 ```mermaid
 flowchart TD
@@ -169,4 +169,4 @@ Less is more. :)
 
 ## 📄 License
 
-AGPL-3.0 — version 1.1.25
+AGPL-3.0 — version 1.1.26
