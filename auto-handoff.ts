@@ -23,7 +23,7 @@
 *	}
 *
 *	@name auto-handoff plugin.
-*	@version 1.1.26
+*	@version 1.1.27
 *	@author Alejandro Carraretto
 *	@assistant MiniMax-M3
 *	@license AGPL-3.0
@@ -702,7 +702,7 @@ class AutoHandoff
 // Plugin factory: load config, build AutoHandoff, register hooks
 export default Plugin.define( {
 	id : "auto-handoff" ,
-	async setup( ctx : Context ) : Promise< () => void >
+	async setup( ctx : Context ) : Promise< () => Promise< void > >
 	{
 		const opts = loadConfig() ;
 
@@ -716,14 +716,22 @@ export default Plugin.define( {
 
 		log( LOG_LEVEL.INFO, `Initialized | project: ${ctx.location.directory}` ) ;
 
-		await ctx.session.hook( "context" , ( event ) =>
+		const registrations : Array<{ dispose : () => Promise< void > }> = [] ;
+
+		registrations.push( await ctx.session.hook( "context" , ( event ) =>
 		{
 			ah.transform( event.sessionID, event as unknown as { messages : MessageLike[] } ) ;
-		} ) ;
+		} ) ) ;
 
-		await ctx.session.hook( "experimental.idle" , ( event ) => ah.handleIdle( event.sessionID ) ) ;
+		registrations.push( await ctx.session.hook( "experimental.idle" , ( event ) => ah.handleIdle( event.sessionID ) ) ) ;
 
-		return () => ah.dispose() ;
+		return async () =>
+		{
+			for ( const registration of registrations )
+				await registration.dispose().catch( () => {} ) ;
+
+			ah.dispose() ;
+		} ;
 	}
 } ) ;
 
