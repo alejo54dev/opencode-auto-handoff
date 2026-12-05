@@ -10,11 +10,15 @@
 
 > Close OpenCode without losing the thread.
 
-- **Auto save** — bounded buffer (`window_size`) writes a `.md` file each time it fills (if `save_periodic: true`), then starts a fresh cycle. Plain text, readable, versionable.
+- **Auto save** — a bounded buffer per session (`window_size`) writes a `.md` file each time it fills (if `save_periodic: true`), then starts a fresh cycle. Plain text, readable, versionable.
 
-- **Auto resurrection** — close saves, open reads. Everything is back where you left it.
+- **Auto resurrection** — close saves, open reads. The most recent handoffs are merged into one `<handoff-resume>` user message and injected into the first request of the first session.
 
-- **No commands, no DB** — just .md files you can read, delete, or push to git.
+- **Per-session isolation** — every session keeps its own buffer and dedup set. Concurrent sessions never read or overwrite each other's files.
+
+- **No commands, no DB** — just `.md` files you can read, delete, or push to git.
+
+- **Noise-free** — non-text parts and DCP/compression tags are stripped before capture, so only conversation text is written.
 
 ## 🧠 Philosophy
 
@@ -24,52 +28,62 @@ On load, it recovers only the conversation — no headers, no metadata, no junk.
 
 ## 🔄 How it works
 
-The plugin registers the v2 `session.hook("context")` hook for both handoff injection and message capture, and keeps one independent state per session:
+The plugin registers two v2 session hooks and one process listener:
 
-1. **Injection (once, on first turn):** if `load_on_start` is true and handoff files exist, `injectHandoff()` unshifts a `<handoff-resume>` user message into `output.messages`. Only the first session to run a request consumes it.
-2. **Capture (every turn):** iterates `output.messages`, deduplicates per session via its own seen set + `isDedup`, extracts clean text, pushes to that session's circular buffer.
-3. **Periodic write (if `save_periodic: true`):** when a session buffer reaches `window_size`, writes a `.handoff/<timestamp>-<session>.md` file, then flushes that session's buffer. With `save_periodic: false` the buffer keeps only the newest `window_size` entries.
+| Hook | What it does |
+|---|---|
+| `session.hook("context")` | Injects the pending startup handoff once, then captures and deduplicates `event.messages` into the buffer of that session. |
+| `session.hook("experimental.idle")` | Backfills that session's last stored message into its buffer, catching an assistant message the context hook may have missed. |
+| `process.once("exit")` | Writes every buffered session on process exit (unless already disposed). |
+| cleanup (`dispose`) | Disposes both hook registrations, writes every buffered session if `save_on_exit`, removes the exit listener. Idempotent. |
 
-On startup, `.handoff/*.md` files are parsed via `parseFeedback()` into `pendingHandoff`. When a session goes idle, its last message is backfilled into that session's buffer (`experimental.idle`). On exit/dispose every buffered session is saved and files rotate (FIFO, `max_stored_files`).
+1. **Injection (once, first turn):** if `load_on_start` is true and handoff files exist, the last `max_load_files` files are parsed and trimmed to the last `window_size` messages, then `injectHandoff()` unshifts a `<handoff-resume>` user message into `event.messages`. Only the first session to run a request consumes it.
+2. **Capture (every turn):** iterates `event.messages`, skips non-user/assistant roles, non-text parts and the injected resume, deduplicates per session (message id + consecutive role/content), sanitizes tags, and pushes clean text to that session's buffer.
+3. **Periodic write (if `save_periodic: true`):** when a session buffer reaches `window_size`, writes `.handoff/<timestamp>-<session>.md` and flushes that session's buffer. With `save_periodic: false` the buffer is trimmed to the newest `window_size` entries instead.
+4. **Idle backfill:** reads the session's last stored message through `ctx.session.context()` and appends it when it has text and is not a duplicate of the last buffered message. It never writes a file by itself.
+5. **Exit / dispose:** writes every non-empty buffer (`exit` or `dispose` reason), then rotates files FIFO to `max_stored_files`.
 
 ```mermaid
 flowchart TD
-    A["🔌 Plugin loads"]
-    A --> B{"load_on_start?"}
-    B -->|"✅ Yes"| C["📂 Read .md files<br/>→ pendingHandoff"]
-    B -->|"❌ No"| D["📝 Messages flow"]
+    A["🔌 Plugin loads"] --> B{"load_on_start?"}
+    B -->|"✅ Yes"| C["📂 Read last max_load_files<br/>→ pendingHandoff"]
+    B -->|"❌ No"| D["📝 context hook · every turn"]
     C --> D
-
-    D --> E{"pendingHandoff?"}
-    E -->|"✅ Yes"| F["📎 Inject &lt;handoff-resume&gt;<br/>→ flush buffer"]
-    E -->|"❌ No"| G["📥 Capture messages"]
+    D --> E{"pendingHandoff<br/>not injected yet?"}
+    E -->|"✅ Yes"| F["📎 Unshift &lt;handoff-resume&gt;<br/>mark injected, flush buffer"]
+    E -->|"❌ No"| G["📥 Capture text parts<br/>filter + dedup per session"]
     F --> G
+    G --> H{"buffer >= window_size<br/>and save_periodic?"}
+    H -->|"✅ Yes"| I["💾 Write .handoff/&lt;ts&gt;-&lt;session&gt;.md<br/>rotate FIFO, flush buffer"]
+    H -->|"❌ No"| J{"save_periodic false<br/>and buffer > window?"}
+    J -->|"✅ Yes"| K["✂️ Keep newest window_size"]
+    J -->|"❌ No"| L["⏳ next turn"]
+    I --> L
+    K --> L
 
-    G --> H{"Buffer >=<br/>window_size?"}
-    H -->|"✅ Yes"| I["💾 Save .md (if save_periodic)<br/>→ flush buffer"]
-    H -.->|"❌ No"| D
-    I -.-> D
-
-    J["🛑 exit / dispose"]
-    J --> K{"save_on_exit?"}
-    K -->|"✅ Yes"| L["💾 Save handoff<br/>→ flush"]
-    K -->|"❌ No"| M["🧹 Cleanup"]
-    L --> M
+    M["💤 experimental.idle"] --> N["🔎 Read last stored message<br/>→ append if not duplicate"]
+    O["🛑 exit / dispose"] --> P{"save_on_exit?"}
+    P -->|"✅ Yes"| Q["💾 Write every buffered session"]
+    P -->|"❌ No"| R["🧹 Cleanup"]
+    Q --> R
 
     style A fill:#1a1a2e,stroke:#e94560,color:#fff
-    style B fill:#16213e,stroke:#e94560,color:#fff
-    style C fill:#0f3460,stroke:#53a8b6,color:#fff
-    style D fill:#1a1a2e,stroke:#e94560,color:#fff
-    style E fill:#16213e,stroke:#e94560,color:#fff
-    style F fill:#0f3460,stroke:#53a8b6,color:#fff
-    style G fill:#1a1a2e,stroke:#e94560,color:#fff
-    style H fill:#16213e,stroke:#e94560,color:#fff
+    style D fill:#16213e,stroke:#e94560,color:#fff
+    style G fill:#0f3460,stroke:#53a8b6,color:#fff
     style I fill:#0f3460,stroke:#53a8b6,color:#fff
-    style J fill:#1a1a2e,stroke:#e94560,color:#fff
-    style K fill:#16213e,stroke:#e94560,color:#fff
-    style L fill:#0f3460,stroke:#53a8b6,color:#fff
-    style M fill:#1a1a2e,stroke:#e94560,color:#fff
+    style M fill:#16213e,stroke:#e94560,color:#fff
+    style O fill:#1a1a2e,stroke:#e94560,color:#fff
 ```
+
+### Per-session state
+
+| Field | Purpose |
+|---|---|
+| `messages` | Circular buffer of `{ role, content }` for that session |
+| `seen` | Message ids already captured in that session (never re-captured after a flush) |
+| `lastActive` | Used to evict the least recently active session when the map exceeds `MAX_SESSIONS` (64) |
+
+On eviction the session's buffer is written as an `evicted (N messages)` handoff when `save_on_exit` is on; otherwise it is dropped. A failed write is logged and never blocks the eviction.
 
 ## 🎯 Use cases
 
@@ -85,6 +99,7 @@ flowchart TD
 
 ```bash
 cp auto-handoff.ts ~/.config/opencode/plugins/auto-handoff.ts
+cp auto-handoff.jsonc ~/.config/opencode/auto-handoff.jsonc   # optional, defaults are used otherwise
 ```
 
 No npm, no build step, no dependencies. OpenCode runs TypeScript natively.
@@ -117,7 +132,7 @@ Copy `auto-handoff.jsonc` (included in this repo) to `~/.config/opencode/` and e
 | `max_stored_files` | `50` | max `.handoff/*.md` files to keep (rotation, min 1) |
 | `log_level` | `"info"` | log level (`silent`, `error`, `info`, `debug`) |
 
-If the file doesn't exist, defaults are used.
+If the file doesn't exist, defaults are used. `window_size`, `max_load_files` and `max_stored_files` are clamped to a minimum of 1.
 
 ## 🪵 Logs
 
@@ -137,9 +152,11 @@ tail -f ~/.config/opencode/auto-handoff.log
 [2026-07-05T10:50:12] [INFO]: Disposed
 ```
 
+Reasons: `periodic`, `evicted`, `exit`, `dispose`. In `debug` mode the plugin also logs runtime parts, skipped empty writes and writes `handoff-resume-<session>.txt` next to the handoffs.
+
 ## 📝 Output format
 
-Each handoff is a `.md` file in `.handoff/<timestamp>-<session>.md` (milliseconds plus a short session suffix keep concurrent sessions from overwriting each other):
+Each handoff is a `.md` file in `.handoff/<timestamp>-<session>.md`. The timestamp is `YYYY-MM-DD-HHMMSSmmm` and the suffix is the last 8 alphanumeric characters of the session id, so concurrent sessions never collide. A same-millisecond write gets a `-1`, `-2`, … suffix.
 
 ```markdown
 # Handoff — 2026-07-03-152700123
@@ -154,11 +171,15 @@ periodic (21 messages)
 - ...
 ```
 
-Messages are dumped in chronological order with a `[user]` or `[assistant]` prefix to mark the role. Internal markdown content of each message (headers, bold, lists) is preserved as-is.
+Messages are dumped in chronological order with a `[user]` or `[assistant]` prefix to mark the role. Internal markdown content of each message (headers, bold, lists) is preserved as-is, up to the last `window_size` entries.
 
 ## 💬 Notes
 
-- The injected `<handoff-resume>` is identified by its synthetic id and skipped during capture, so it is never written back to memory.
+- **The injected resume is never captured** — it has the synthetic id `handoff-resume` and is skipped by the capture loop.
+- **Sanitization** — DCP tags, `[Tool output truncated]`, `[Old tool result]` and compression markers are stripped before writing.
+- **Rotation only touches `.md`** — `.txt` debug dumps are ignored by the file listing and rotation.
+- **Seen ids survive flushes** — a message id is captured once per session even after its buffer is written and cleared.
+- **Idle does not write** — it only backfills; the file is written by the periodic cycle, eviction, exit or dispose.
 
 Less is more. :)
 
