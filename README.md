@@ -1,8 +1,8 @@
 # Auto Handoff — (your session is safe)
 
-![Version](https://img.shields.io/badge/version-1.1.23-blue)
+![Version](https://img.shields.io/badge/version-1.1.25-blue)
 ![License](https://img.shields.io/badge/license-AGPL%203.0-blue)
-![OpenCode v1](https://img.shields.io/badge/OpenCode-v1-purple)
+![OpenCode v2](https://img.shields.io/badge/OpenCode-v2-purple)
 
 > You close OpenCode, come back the next day and all context is gone? You have to re-explain everything from scratch? Not anymore!
 
@@ -24,13 +24,13 @@ On load, it recovers only the conversation — no headers, no metadata, no junk.
 
 ## 🔄 How it works
 
-The plugin uses a single hook — `experimental.chat.messages.transform` — for both handoff injection and message capture:
+The plugin registers the v2 `session.hook("context")` hook for both handoff injection and message capture, and keeps one independent state per session:
 
-1. **Injection (once, on first turn):** if `load_on_start` is true and handoff files exist, `injectHandoff()` unshifts a `<handoff-resume>` user message into `output.messages`. The buffer is flushed after injection.
-2. **Capture (every turn):** iterates `output.messages`, deduplicates via `seenMessageIds` + `isDedup`, extracts clean text, pushes to circular buffer.
-3. **Periodic write (if `save_periodic: true`):** when buffer reaches `window_size`, writes a `.handoff/<ts>.md` file, then flushes.
+1. **Injection (once, on first turn):** if `load_on_start` is true and handoff files exist, `injectHandoff()` unshifts a `<handoff-resume>` user message into `output.messages`. Only the first session to run a request consumes it.
+2. **Capture (every turn):** iterates `output.messages`, deduplicates per session via its own seen set + `isDedup`, extracts clean text, pushes to that session's circular buffer.
+3. **Periodic write (if `save_periodic: true`):** when a session buffer reaches `window_size`, writes a `.handoff/<timestamp>-<session>.md` file, then flushes that session's buffer. With `save_periodic: false` the buffer keeps only the newest `window_size` entries.
 
-On startup, `.handoff/*.md` files are parsed via `parseFeedback()` into `pendingHandoff`. On exit/dispose the buffer is saved and rotated (FIFO, `max_stored_files`).
+On startup, `.handoff/*.md` files are parsed via `parseFeedback()` into `pendingHandoff`. On exit/dispose every buffered session is saved, the most recent sessions are backfilled with their last message, and files rotate (FIFO, `max_stored_files`).
 
 ```mermaid
 flowchart TD
@@ -131,18 +131,18 @@ tail -f ~/.config/opencode/auto-handoff.log
 [2026-07-05T10:30:00] [INFO]: Config loaded
 [2026-07-05T10:30:01] [INFO]: Handoff loaded: 5 file(s), 20 messages
 [2026-07-05T10:30:01] [INFO]: Initialized | project: /home/user/myapp
-[2026-07-05T10:35:12] [INFO]: Handoff written: periodic (20 messages): /home/user/myapp/.handoff/2026-07-05-103512.md
+[2026-07-05T10:35:12] [INFO]: Handoff written: periodic (20 messages): /home/user/myapp/.handoff/2026-07-05-103512120-a1b2c3d4.md
 [2026-07-05T10:40:23] [INFO]: Handoff injected: 20 messages, 6128 bytes
-[2026-07-05T10:50:12] [INFO]: Handoff written: dispose (3 messages): /home/user/myapp/.handoff/2026-07-05-105012.md
+[2026-07-05T10:50:12] [INFO]: Handoff written: dispose (3 messages): /home/user/myapp/.handoff/2026-07-05-105012450-a1b2c3d4.md
 [2026-07-05T10:50:12] [INFO]: Disposed
 ```
 
 ## 📝 Output format
 
-Each handoff is a `.md` file in `.handoff/<timestamp>.md`:
+Each handoff is a `.md` file in `.handoff/<timestamp>-<session>.md` (milliseconds plus a short session suffix keep concurrent sessions from overwriting each other):
 
 ```markdown
-# Handoff — 2026-07-03-152700
+# Handoff — 2026-07-03-152700123
 
 ## Reason
 periodic (21 messages)
@@ -158,7 +158,7 @@ Messages are dumped in chronological order with a `[user]` or `[assistant]` pref
 
 ## 💬 Notes
 
-- Injected `<handoff-resume>` is marked `synthetic: true` so OpenCode treats it as system content, not a real user turn.
+- The injected `<handoff-resume>` is identified by its synthetic id and skipped during capture, so it is never written back to memory.
 
 Less is more. :)
 
@@ -169,4 +169,4 @@ Less is more. :)
 
 ## 📄 License
 
-AGPL-3.0 — version 1.1.23
+AGPL-3.0 — version 1.1.25
