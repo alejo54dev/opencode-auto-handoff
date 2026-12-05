@@ -23,14 +23,14 @@
 *	}
 *
 *	@name auto-handoff plugin.
-*	@version 1.1.23
+*	@version 1.1.24
 *	@author Alejandro Carraretto
 *	@assistant MiniMax-M3
 *	@license AGPL-3.0
-*	@compatibility OpenCode v1
+*	@compatibility OpenCode v2
 */
 
-import type { Plugin, PluginInput } from "@opencode-ai/plugin" ;
+import { Plugin, type Context } from "@opencode/plugin" ;
 import { mkdirSync, existsSync, appendFileSync, writeFileSync, readFileSync, readdirSync, unlinkSync } from "node:fs" ;
 import { homedir } from "node:os" ;
 import { join } from "node:path" ;
@@ -75,6 +75,9 @@ const FILTER_PATTERNS =
 	/\[Compressed[\s\S]*/gi,
 ];
 
+// Identity of the synthetic resume message injected into the request context
+const RESUME_ID = "handoff-resume" ;
+
 // ─── Interfaces ────────────────────────────────────────────────────────────
 
 interface Config
@@ -89,10 +92,20 @@ interface Config
 	log_level        : "silent" | "error" | "info" | "debug" ;
 }
 
+// A message as exposed by the v2 context hook: model-facing content parts
 interface MessageLike
 {
-	info: { role : "user" | "assistant"; id? : string; sessionID? : string; summary? : boolean } ;
-	parts: Array<{ type : string; text? : string; synthetic? : boolean; ignored? : boolean }> ;
+	id? : string ;
+	role : string ;
+	content : Array<{ type : string; text? : string }> ;
+}
+
+// A stored session message as returned by ctx.session.context()
+interface StoredMessage
+{
+	type : string ;
+	text? : string ;
+	content? : Array<{ type : string; text? : string }> ;
 }
 
 interface MessageEntry
@@ -163,7 +176,7 @@ class AutoHandoff
 	private config     : Config ;
 	private projectDir : string ;
 	private handoffDir : string ;
-	private client     : PluginInput[ "client" ] ;
+	private client     : Context[ "session" ] ;
 
 	private messages         : MessageEntry[]  = [] ;
 	private seenMessageIds   : Set<string>     = new Set() ;
@@ -173,7 +186,7 @@ class AutoHandoff
 	private _boundOnExit : () => void ;
 
 	// Initialize plugin: bind exit listener, load handoffs if load_on_start
-	constructor( config : Config, projectDir : string, client : PluginInput[ "client" ] )
+	constructor( config : Config, projectDir : string, client : Context[ "session" ] )
 	{
 		this.config     = config ;
 		this.projectDir = projectDir ;
@@ -202,36 +215,56 @@ class AutoHandoff
 	// True if message is the injected <handoff-resume> (skip re-capture)
 	protected isHandoffResume( msg : MessageLike ) : boolean
 	{
-		return ( msg.info.role == "user" && msg.info.id == "handoff-resume" ) ;
+		return ( msg.role == "user" && msg.id == RESUME_ID ) ;
 	}
 
 	// True if message id already tracked in seenMessageIds
 	protected isAlreadySeen( msg : MessageLike ) : boolean
 	{
-		return ( !! msg.info.id && this.seenMessageIds.has( msg.info.id ) ) ;
+		return ( !! msg.id && this.seenMessageIds.has( msg.id ) ) ;
 	}
 
-	// True if part is runtime-injected (non-text, synthetic, ignored) or belongs
-	// to a compaction checkpoint (summary message) — state, not conversation
-	protected isRuntime( p : { type : string; synthetic? : boolean; ignored? : boolean }, info : { summary? : boolean } ) : boolean
+	// True if part is runtime-injected (non-text) — state, not conversation
+	protected isRuntime( p : { type : string } ) : boolean
 	{
-		const is = ( info.summary == true || p.type != "text" || p.synthetic == true || p.ignored == true ) ;
+		const is = ( p.type != "text" ) ;
 
 		if ( is )
-			log( LOG_LEVEL.DEBUG, `Runtime part: type=${p.type} synthetic=${p.synthetic} ignored=${p.ignored} summary=${info.summary}` ) ;
+			log( LOG_LEVEL.DEBUG, `Runtime part: type=${p.type}` ) ;
 
 		return is ;
 	}
 
-	// Extract plain text from a message, stripping runtime parts and noise tags
+	// Extract plain text from a model-facing message, stripping runtime parts and noise tags
 	protected extractText( message : MessageLike ) : string
 	{
 		const chunks : string[] = [] ;
-		const parts = message.parts ?? [] ;
 
-		for ( const part of parts )
+		for ( const part of message.content ?? [] )
 		{
-			if ( this.isRuntime( part, message.info ) ) continue ;
+			if ( this.isRuntime( part ) ) continue ;
+			if ( part.text ) chunks.push( part.text ) ;
+		}
+
+		let text = chunks.join( "\n" ) ;
+
+		for ( const pattern of FILTER_PATTERNS )
+			text = text.replace( pattern, "" ) ;
+
+		return text.trim() ;
+	}
+
+	// Extract plain text from a stored session message (user text or assistant parts)
+	protected extractStoredText( message : StoredMessage ) : string
+	{
+		const chunks : string[] = [] ;
+
+		if ( typeof message.text == "string" )
+			chunks.push( message.text ) ;
+
+		for ( const part of message.content ?? [] )
+		{
+			if ( part.type != "text" ) continue ;
 			if ( part.text ) chunks.push( part.text ) ;
 		}
 
@@ -257,7 +290,7 @@ class AutoHandoff
 
 			if ( match )
 			{
-				current = { role : match[ 1 ], content : match[ 2 ] } ;
+				current = { role : match[ 1 ] as MessageEntry[ "role" ], content : match[ 2 ] } ;
 				entries.push( current ) ;
 			}
 			else if ( current )
@@ -419,23 +452,27 @@ class AutoHandoff
 		}
 	}
 
-	// Fetch single latest message via SDK for dispose
+	// Fetch the latest conversation message through the session context for dispose
 	protected async fetchLastMessage( sessionID : string ) : Promise<MessageEntry | null>
 	{
 		try
 		{
-			const result = await this.client.session.messages( {
-				path  : { id : sessionID } ,
-				query : { limit : 1 } ,
-			} ) ;
+			const result = await this.client.context( { sessionID } ) ;
+			const stored = ( Array.isArray( result ) ? result : ( result as { data? : StoredMessage[] } )?.data ) ?? [] ;
 
-			const msg = result?.data?.[ 0 ] ;
-			if ( ! msg ) return null ;
+			for ( let i = stored.length - 1 ; i >= 0 ; i-- )
+			{
+				const msg = stored[ i ] as StoredMessage ;
 
-			const text = this.extractText( msg as MessageLike ) ;
-			if ( ! text ) return null ;
+				if ( ! this.isValidRole( msg.type ) ) continue ;
 
-			return { role : msg.info.role, content : text } ;
+				const text = this.extractStoredText( msg ) ;
+				if ( ! text ) continue ;
+
+				return { role : msg.type as MessageEntry[ "role" ], content : text } ;
+			}
+
+			return null ;
 		}
 		catch
 		{
@@ -445,17 +482,17 @@ class AutoHandoff
 	}
 
 	// Inject pending handoff as synthetic <handoff-resume> user message
-	protected injectHandoff( output : { messages? : MessageLike[] } ) : boolean
+	protected injectHandoff( output : { messages : MessageLike[] } ) : boolean
 	{
 		if ( this.pendingHandoff == null ) return false ;
 
 		const injection = this.buildInjection( this.pendingHandoff ) ;
 
 		output.messages.unshift( {
-			info : { role : "user", id : "handoff-resume" },
-			// synthetic: system-injected content; capture skips it via isRuntime()
-			parts : [ { type : "text", text : injection, synthetic : true } ],
-		} as MessageLike ) ;
+			id : RESUME_ID,
+			role : "user",
+			content : [ { type : "text", text : injection } ],
+		} as never ) ;
 
 		log( LOG_LEVEL.INFO, `Handoff injected: ${this.pendingHandoff.length} messages, ${injection.length} bytes` ) ;
 
@@ -474,10 +511,12 @@ class AutoHandoff
 	// ── Public hooks ──────────────────────────────────────────────────────
 
 	// Store captured messages into the handoff buffer; flush/rotate when save_periodic window reached
-	public async transform( output : { messages? : MessageLike[] } ) : Promise<void>
+	public transform( sessionID : string, output : { messages : MessageLike[] } ) : void
 	{
 		try
 		{
+			if ( sessionID ) this.currentSessionID = sessionID ;
+
 			if ( this.config.load_on_start ) // load_on_start !!
 				this.injectHandoff( output ) ;
 
@@ -487,18 +526,16 @@ class AutoHandoff
 			{
 				if ( this.isHandoffResume( msg ) ) continue ;
 				if ( this.isAlreadySeen( msg ) ) continue ;
-				if ( ! this.isValidRole( msg.info.role ) ) continue ;
+				if ( ! this.isValidRole( msg.role ) ) continue ;
 
-				if ( msg.info?.sessionID ) this.currentSessionID = msg.info.sessionID ;
-
-				const text = this.extractText( msg as MessageLike ) ;
+				const text = this.extractText( msg ) ;
 				if ( ! text ) continue ;
 
-				if ( this.isDedup( msg.info.role, text ) ) continue ;
+				if ( this.isDedup( msg.role, text ) ) continue ;
 
-				this.messages.push( { role : msg.info.role, content : text } ) ;
+				this.messages.push( { role : msg.role as MessageEntry[ "role" ], content : text } ) ;
 
-				if ( msg.info.id ) this.seenMessageIds.add( msg.info.id ) ;
+				if ( msg.id ) this.seenMessageIds.add( msg.id ) ;
 			}
 
 			if ( this.shouldWritePeriodic() )
@@ -509,11 +546,11 @@ class AutoHandoff
 		}
 		catch ( err )
 		{
-			log( LOG_LEVEL.ERROR, `messages.transform: ${( err as Error ).message}` ) ;
+			log( LOG_LEVEL.ERROR, `context hook: ${( err as Error ).message}` ) ;
 		}
 	}
 
-	// Hook: fetch last message, write handoff, remove exit listener
+	// Cleanup: fetch last message, write handoff, remove exit listener
 	public async dispose() : Promise<void>
 	{
 		if ( this.config.save_on_exit )
@@ -544,27 +581,29 @@ class AutoHandoff
 // ─── Plugin ────────────────────────────────────────────────────────────────
 
 // Plugin factory: load config, build AutoHandoff, register hooks
-export default ( async ( ctx : PluginInput ) =>
-{
-	const opts = loadConfig() ;
-
-	if ( ! opts.enabled )
+export default Plugin.define( {
+	id : "auto-handoff" ,
+	async setup( ctx : Context ) : Promise< () => Promise< void > >
 	{
-		log( LOG_LEVEL.INFO, "Disabled" ) ;
-		return {} ;
-	}
+		const opts = loadConfig() ;
 
-	const ah = new AutoHandoff( opts, ctx.directory, ctx.client ) ;
-
-	log( LOG_LEVEL.INFO, `Initialized | project: ${ctx.directory}` ) ;
-
-	return {
-		"experimental.chat.messages.transform" : async ( input : unknown, output : { messages? : MessageLike[] } ) =>
+		if ( ! opts.enabled )
 		{
-			ah.transform( output ) ;
-		},
-		dispose : () => ah.dispose(),
-	};
-} ) satisfies Plugin ;
+			log( LOG_LEVEL.INFO, "Disabled" ) ;
+			return async () => {} ;
+		}
+
+		const ah = new AutoHandoff( opts, ctx.location.directory, ctx.session ) ;
+
+		log( LOG_LEVEL.INFO, `Initialized | project: ${ctx.location.directory}` ) ;
+
+		await ctx.session.hook( "context" , ( event ) =>
+		{
+			ah.transform( event.sessionID, event as unknown as { messages : MessageLike[] } ) ;
+		} ) ;
+
+		return () => ah.dispose() ;
+	}
+} ) ;
 
 // ─── END ──────────────────────────────────────────────────────────────
