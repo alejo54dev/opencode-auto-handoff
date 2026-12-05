@@ -10,11 +10,11 @@
 
 > Close OpenCode without losing the thread.
 
-- **Auto save** — a bounded buffer per session (`window_size`) writes a `.md` file each time it fills (if `save_periodic: true`), then starts a fresh cycle. Plain text, readable, versionable.
+- **Auto save** — a windowed buffer per session: on each context turn, once the buffer has reached `window_size`, it writes a `.md` file (if `save_periodic: true`) and flushes the buffer. Plain text, readable, versionable.
 
 - **Auto resurrection** — close saves, open reads. The most recent handoffs are merged into one `<handoff-resume>` user message and injected into the first request of the first session.
 
-- **Per-session isolation** — every session keeps its own buffer and dedup set. Concurrent sessions never read or overwrite each other's files.
+- **Per-session isolation** — every session keeps its own buffer and dedup set, and its filename suffix keeps concurrent writes apart.
 
 - **No commands, no DB** — just `.md` files you can read, delete, or push to git.
 
