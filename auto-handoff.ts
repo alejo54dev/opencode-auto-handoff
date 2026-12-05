@@ -78,6 +78,10 @@ const FILTER_PATTERNS =
 // Identity of the synthetic resume message injected into the request context
 const RESUME_ID = "handoff-resume" ;
 
+// Per-session memory bounds: active sessions kept, sessions backfilled on dispose
+const MAX_SESSIONS = 64 ;
+const MAX_BACKFILL = 8 ;
+
 // ─── Interfaces ────────────────────────────────────────────────────────────
 
 interface Config
@@ -112,6 +116,14 @@ interface MessageEntry
 {
 	role: "user" | "assistant" ;
 	content : string ;
+}
+
+// Per-session capture state: its own buffer and dedup set
+interface SessionState
+{
+	messages   : MessageEntry[] ;
+	seen       : Set<string> ;
+	lastActive : number ;
 }
 
 // ─── Global Helpers ──────────────────────────────────────────────────────────
@@ -178,10 +190,10 @@ class AutoHandoff
 	private handoffDir : string ;
 	private client     : Context[ "session" ] ;
 
-	private messages         : MessageEntry[]  = [] ;
-	private seenMessageIds   : Set<string>     = new Set() ;
-	private currentSessionID : string | null   = null ;
 	private pendingHandoff   : MessageEntry[]  | null ;
+	private sessions         : Map<string, SessionState> = new Map() ;
+	private injected         = false ;
+	private disposed         = false ;
 
 	private _boundOnExit : () => void ;
 
@@ -199,29 +211,87 @@ class AutoHandoff
 		this.pendingHandoff = this.config.load_on_start ? this.loadHandoffs() : null ;
 	}
 
-	// Clear the in-memory message buffer
-	protected flushMessages() : void
+	// Get (or create) the capture state for a session, evicting the least
+	// recently active one when the map is full.
+	protected stateFor( sessionID : string ) : SessionState
 	{
-		this.messages.length = 0 ;
+		let state = this.sessions.get( sessionID ) ;
+
+		if ( ! state )
+		{
+			state = { messages : [], seen : new Set(), lastActive : Date.now() } ;
+			this.sessions.set( sessionID, state ) ;
+
+			while ( this.sessions.size > MAX_SESSIONS )
+			{
+				let oldestID : string | null = null ;
+				let oldestAt = Infinity ;
+
+				for ( const [ id, candidate ] of this.sessions )
+				{
+					if ( id == sessionID ) continue ;
+					if ( candidate.lastActive < oldestAt )
+					{
+						oldestAt = candidate.lastActive ;
+						oldestID = id ;
+					}
+				}
+
+				if ( ! oldestID ) break ;
+
+				const before = this.sessions.size ;
+				this.evict( oldestID ) ;
+
+				if ( this.sessions.size >= before ) break ;
+			}
+		}
+
+		state.lastActive = Date.now() ;
+		return state ;
+	}
+
+	// Drop a session state; persist its buffer first when save_on_exit is on.
+	// If that write fails the state is kept so dispose can retry.
+	protected evict( sessionID : string ) : void
+	{
+		const state = this.sessions.get( sessionID ) ;
+
+		if ( ! state ) return ;
+
+		if ( state.messages.length && this.config.save_on_exit )
+		{
+			const written = this.writeHandoff( `evicted (${ state.messages.length } messages)`, state.messages, sessionID ) ;
+
+			if ( ! written ) return ;
+		}
+
+		this.sessions.delete( sessionID ) ;
+	}
+
+	// Clear a session's in-memory message buffer (seen ids stay)
+	protected flushMessages( state : SessionState ) : void
+	{
+		state.messages.length = 0 ;
 	}
 
 	// True if last buffered message matches role+content (dedup guard)
-	protected isDedup( role : string, content : string ) : boolean
+	protected isDedup( state : SessionState, role : string, content : string ) : boolean
 	{
-		const last = this.messages[ this.messages.length - 1 ] ;
+		const last = state.messages[ state.messages.length - 1 ] ;
+
 		return ( !! last && last.role == role && last.content == content ) ;
+	}
+
+	// True if message id already tracked in this session's seen set
+	protected isAlreadySeen( state : SessionState, msg : MessageLike ) : boolean
+	{
+		return ( !! msg.id && state.seen.has( msg.id ) ) ;
 	}
 
 	// True if message is the injected <handoff-resume> (skip re-capture)
 	protected isHandoffResume( msg : MessageLike ) : boolean
 	{
 		return ( msg.role == "user" && msg.id == RESUME_ID ) ;
-	}
-
-	// True if message id already tracked in seenMessageIds
-	protected isAlreadySeen( msg : MessageLike ) : boolean
-	{
-		return ( !! msg.id && this.seenMessageIds.has( msg.id ) ) ;
 	}
 
 	// True if part is runtime-injected (non-text) — state, not conversation
@@ -330,14 +400,22 @@ class AutoHandoff
 		return [ "user", "assistant" ].includes( role ) ;
 	}
 
-	// Local timestamp as YYYY-MM-DD-HHMMSS for filenames
+	// Local timestamp as YYYY-MM-DD-HHMMSSmmm for filenames
 	protected fileTimestamp() : string
 	{
 		const utc    = new Date() ;
 		const offset = utc.getTimezoneOffset() ;
 		const local  = new Date( utc.getTime() - offset * 60 * 1000 ) ;
 
-		return local.toISOString().slice( 0, 19 ).replace( 'T', '-' ).replace( /:/g, '' ) ;
+		return local.toISOString().slice( 0, 23 ).replace( 'T', '-' ).replace( /[:.]/g, "" ) ;
+	}
+
+	// Short, filesystem-safe suffix so concurrent sessions never collide
+	protected sessionSuffix( sessionID : string ) : string
+	{
+		const clean = ( sessionID || "unknown" ).replace( /[^A-Za-z0-9]/g, "" ) ;
+
+		return clean.slice( -8 ) || "unknown" ;
 	}
 
 	// Build the <handoff-resume> XML injected into context
@@ -382,24 +460,33 @@ class AutoHandoff
 		);
 	}
 
-	// True when save_periodic and buffer reached window_size
-	protected shouldWritePeriodic() : boolean
+	// True when save_periodic and the session buffer reached window_size
+	protected shouldWritePeriodic( state : SessionState ) : boolean
 	{
-		return ( this.config.save_periodic && ( this.messages.length >= this.config.window_size ) ) ;
+		return ( this.config.save_periodic && ( state.messages.length >= this.config.window_size ) ) ;
 	}
 
-	// Write a .md handoff file (skip if empty), rotate, log
-	protected writeHandoff( reason : string, entries : MessageEntry[] = this.messages ) : void
+	// Write a .md handoff file (skip if empty), rotate, log. Returns success.
+	protected writeHandoff( reason : string, entries : MessageEntry[], sessionID : string ) : boolean
 	{
 		if ( entries.length <= 0 )
 		{
 			log( LOG_LEVEL.DEBUG, `Handoff skipped (no messages): ${reason}` ) ;
-			return ;
+			return false ;
 		}
+
 		try
 		{
 			const ts = this.fileTimestamp() ;
-			const path = join( this.handoffDir, `${ts}.md` ) ;
+			const suffix = this.sessionSuffix( sessionID ) ;
+			let name = `${ ts }-${ suffix }.md` ;
+			let path = join( this.handoffDir, name ) ;
+			let seq = 1 ;
+
+			// Same millisecond (rapid periodic cycles) must not overwrite.
+			while ( existsSync( path ) && seq < 1000 )
+				path = join( this.handoffDir, `${ ts }-${ suffix }-${ seq ++ }.md` ) ;
+
 			const content = this.buildFileContent( ts, reason, entries, this.config.window_size ) ;
 
 			mkdirSync( this.handoffDir, { recursive : true } ) ;
@@ -408,24 +495,30 @@ class AutoHandoff
 			this.rotateHandoffFiles( this.handoffDir, this.config.max_stored_files ) ;
 
 			log( LOG_LEVEL.INFO, `Handoff written: ${reason}: ${path}` ) ;
+
+			return true ;
 		}
 		catch ( err )
 		{
 			log( LOG_LEVEL.ERROR, `write failed: ${( err as Error ).message}` ) ;
+			return false ;
 		}
 	}
 
-	// Process exit handler: write handoff if save_on_exit, then flush
+	// Process exit handler: write every buffered session, then clear
 	protected onExit() : void
 	{
-		if ( ! this.config.save_on_exit ) return ;
+		if ( this.disposed || ! this.config.save_on_exit ) return ;
 
-		try
+		for ( const [ sessionID, state ] of this.sessions )
 		{
-			this.writeHandoff( `exit (${this.messages.length} messages)` ) ;
-			this.flushMessages() ;
+			try
+			{
+				this.writeHandoff( `exit (${ state.messages.length } messages)`, state.messages, sessionID ) ;
+				this.flushMessages( state ) ;
+			}
+			catch { /* non-fatal */ }
 		}
-		catch { /* non-fatal */ }
 	}
 
 	// Load recent handoff files into pendingHandoff (load_on_start)
@@ -481,10 +574,10 @@ class AutoHandoff
 		}
 	}
 
-	// Inject pending handoff as synthetic <handoff-resume> user message
-	protected injectHandoff( output : { messages : MessageLike[] } ) : boolean
+	// Inject the startup handoff once, into the first session that runs a request
+	protected injectHandoff( sessionID : string, state : SessionState, output : { messages : MessageLike[] } ) : boolean
 	{
-		if ( this.pendingHandoff == null ) return false ;
+		if ( this.injected || this.pendingHandoff == null ) return false ;
 
 		const injection = this.buildInjection( this.pendingHandoff ) ;
 
@@ -498,50 +591,71 @@ class AutoHandoff
 
 		if ( this.config.log_level == "debug" )
 		{
-			writeFileSync( join( this.projectDir, "handoff-resume.txt" ), injection ) ;
-			log( LOG_LEVEL.DEBUG, `handoff-resume.txt written` ) ;
+			try
+			{
+				mkdirSync( this.handoffDir, { recursive : true } ) ;
+				writeFileSync( join( this.handoffDir, `handoff-resume-${ this.sessionSuffix( sessionID ) }.txt` ), injection ) ;
+				log( LOG_LEVEL.DEBUG, "Handoff resume dump written" ) ;
+			}
+			catch ( err )
+			{
+				log( LOG_LEVEL.ERROR, `resume dump failed: ${( err as Error ).message}` ) ;
+			}
 		}
 
+		state.seen.add( RESUME_ID ) ;
+		this.injected = true ;
 		this.pendingHandoff = null ;
-		this.flushMessages() ;
+		this.flushMessages( state ) ;
 
 		return true ;
 	}
 
 	// ── Public hooks ──────────────────────────────────────────────────────
 
-	// Store captured messages into the handoff buffer; flush/rotate when save_periodic window reached
+	// Store captured messages into the session buffer; flush/rotate when the
+	// periodic window is reached, or trim oldest entries when periodic is off.
 	public transform( sessionID : string, output : { messages : MessageLike[] } ) : void
 	{
 		try
 		{
-			if ( sessionID ) this.currentSessionID = sessionID ;
+			if ( this.disposed ) return ;
 
-			if ( this.config.load_on_start ) // load_on_start !!
-				this.injectHandoff( output ) ;
+			const sid   = sessionID || "unknown" ;
+			const state = this.stateFor( sid ) ;
+
+			if ( this.config.load_on_start )
+				this.injectHandoff( sid, state, output ) ;
 
 			if ( ! output.messages?.length ) return ;
 
 			for ( const msg of output.messages )
 			{
 				if ( this.isHandoffResume( msg ) ) continue ;
-				if ( this.isAlreadySeen( msg ) ) continue ;
+				if ( this.isAlreadySeen( state, msg ) ) continue ;
 				if ( ! this.isValidRole( msg.role ) ) continue ;
 
 				const text = this.extractText( msg ) ;
 				if ( ! text ) continue ;
 
-				if ( this.isDedup( msg.role, text ) ) continue ;
+				if ( this.isDedup( state, msg.role, text ) ) continue ;
 
-				this.messages.push( { role : msg.role as MessageEntry[ "role" ], content : text } ) ;
+				state.messages.push( { role : msg.role as MessageEntry[ "role" ], content : text } ) ;
 
-				if ( msg.id ) this.seenMessageIds.add( msg.id ) ;
+				if ( msg.id ) state.seen.add( msg.id ) ;
 			}
 
-			if ( this.shouldWritePeriodic() )
+			if ( this.shouldWritePeriodic( state ) )
 			{
-				this.writeHandoff( `periodic (${this.messages.length} messages)` ) ;
-				this.flushMessages() ;
+				const reason = `periodic (${ state.messages.length } messages)` ;
+
+				if ( this.writeHandoff( reason, state.messages, sid ) )
+					this.flushMessages( state ) ;
+			}
+			else if ( ! this.config.save_periodic && state.messages.length > this.config.window_size )
+			{
+				// save_periodic false must still be bounded: keep the newest window.
+				state.messages.splice( 0, state.messages.length - this.config.window_size ) ;
 			}
 		}
 		catch ( err )
@@ -550,30 +664,46 @@ class AutoHandoff
 		}
 	}
 
-	// Cleanup: fetch last message, write handoff, remove exit listener
+	// Cleanup: backfill the most recent sessions, write handoffs, remove listener
 	public async dispose() : Promise<void>
 	{
+		if ( this.disposed ) return ;
+
+		this.disposed = true ;
+		process.removeListener( "exit", this._boundOnExit ) ;
+
 		if ( this.config.save_on_exit )
 		{
-			try
+			const recent = [ ...this.sessions.entries() ]
+				.sort( ( a, b ) => b[ 1 ].lastActive - a[ 1 ].lastActive )
+				.slice( 0, MAX_BACKFILL ) ;
+
+			for ( const [ sessionID, state ] of recent )
 			{
-				if ( this.currentSessionID )
+				try
 				{
-					const last = await this.fetchLastMessage( this.currentSessionID ) ;
-					if ( last && ! this.isDedup( last.role, last.content ) ) this.messages.push( last ) ;
-				}
+					const last = await this.fetchLastMessage( sessionID ) ;
 
-				if ( this.messages.length )
-				{
-					this.writeHandoff( `dispose (${this.messages.length} messages)`, this.messages ) ;
+					if ( last && ! this.isDedup( state, last.role, last.content ) )
+						state.messages.push( last ) ;
 				}
-
-				this.flushMessages() ;
+				catch { /* non-fatal */ }
 			}
-			catch { /* non-fatal */ }
+
+			for ( const [ sessionID, state ] of this.sessions )
+			{
+				try
+				{
+					if ( state.messages.length )
+						this.writeHandoff( `dispose (${ state.messages.length } messages)`, state.messages, sessionID ) ;
+
+					this.flushMessages( state ) ;
+				}
+				catch { /* non-fatal */ }
+			}
 		}
 
-		process.removeListener( "exit", this._boundOnExit ) ;
+		this.sessions.clear() ;
 		log( LOG_LEVEL.INFO, "Disposed" ) ;
 	}
 }
