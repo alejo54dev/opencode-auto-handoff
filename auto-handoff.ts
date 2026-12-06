@@ -2,13 +2,13 @@
 *	auto-handoff.ts
 *
 *	OpenCode plugin — periodic + exit handoff writer, startup handoff reader.
-*	Windowed buffer (window_size) writes .handoff/<timestamp>-<session>.md on cycle (if save_periodic) and on session exit.
+*	Windowed buffer (window_size) writes .handoff/<timestamp>.md on cycle (if save_periodic) and on session exit.
 *	Loads handoffs on startup. No keywords, no database.
 *
 *	Install: cp auto-handoff.ts ~/.config/opencode/plugins/auto-handoff.ts
 *	Config:  ~/.config/opencode/auto-handoff.jsonc
 *	Log:     ~/.config/opencode/auto-handoff.log
-*	Output: <project>/.handoff/<timestamp>-<session>.md
+*	Output: <project>/.handoff/<timestamp>.md
 *
 *	@example ~/.config/opencode/auto-handoff.jsonc
 *	{
@@ -23,7 +23,7 @@
 *	}
 *
 *	@name auto-handoff plugin.
-*	@version 1.1.27
+*	@version 1.1.28
 *	@author Alejandro Carraretto
 *	@assistant MiniMax-M3
 *	@license AGPL-3.0
@@ -249,7 +249,7 @@ class AutoHandoff
 		const state = this.sessions.get( sessionID ) ;
 
 		if ( state?.messages.length && this.config.save_on_exit )
-			this.writeHandoff( `evicted (${ state.messages.length } messages)`, state.messages, sessionID ) ;
+			this.writeHandoff( `evicted (${ state.messages.length } messages)`, state.messages ) ;
 
 		this.sessions.delete( sessionID ) ;
 	}
@@ -396,14 +396,6 @@ class AutoHandoff
 		return local.toISOString().slice( 0, 23 ).replace( 'T', '-' ).replace( /[:.]/g, "" ) ;
 	}
 
-	// Short, filesystem-safe suffix so concurrent sessions never collide
-	protected sessionSuffix( sessionID : string ) : string
-	{
-		const clean = ( sessionID || "unknown" ).replace( /[^A-Za-z0-9]/g, "" ) ;
-
-		return clean.slice( -8 ) || "unknown" ;
-	}
-
 	// Build the <handoff-resume> XML injected into context
 	protected buildInjection( entries : MessageEntry[] ) : string
 	{
@@ -453,7 +445,7 @@ class AutoHandoff
 	}
 
 	// Write a .md handoff file (skip if empty), rotate, log. Returns success.
-	protected writeHandoff( reason : string, entries : MessageEntry[], sessionID : string ) : boolean
+	protected writeHandoff( reason : string, entries : MessageEntry[] ) : boolean
 	{
 		if ( entries.length <= 0 )
 		{
@@ -464,14 +456,12 @@ class AutoHandoff
 		try
 		{
 			const ts = this.fileTimestamp() ;
-			const suffix = this.sessionSuffix( sessionID ) ;
-			let name = `${ ts }-${ suffix }.md` ;
-			let path = join( this.handoffDir, name ) ;
+			let path = join( this.handoffDir, `${ ts }.md` ) ;
 			let seq = 1 ;
 
 			// Same millisecond (rapid periodic cycles) must not overwrite.
 			while ( existsSync( path ) && seq < 1000 )
-				path = join( this.handoffDir, `${ ts }-${ suffix }-${ seq ++ }.md` ) ;
+				path = join( this.handoffDir, `${ ts }-${ seq ++ }.md` ) ;
 
 			const content = this.buildFileContent( ts, reason, entries, this.config.window_size ) ;
 
@@ -500,7 +490,7 @@ class AutoHandoff
 		{
 			try
 			{
-				this.writeHandoff( `exit (${ state.messages.length } messages)`, state.messages, sessionID ) ;
+				this.writeHandoff( `exit (${ state.messages.length } messages)`, state.messages ) ;
 				this.flushMessages( state ) ;
 			}
 			catch { /* non-fatal */ }
@@ -561,7 +551,7 @@ class AutoHandoff
 	}
 
 	// Inject the startup handoff once, into the first session that runs a request
-	protected injectHandoff( sessionID : string, state : SessionState, output : { messages : MessageLike[] } ) : boolean
+	protected injectHandoff( state : SessionState, output : { messages : MessageLike[] } ) : boolean
 	{
 		if ( this.injected || this.pendingHandoff == null ) return false ;
 
@@ -580,7 +570,7 @@ class AutoHandoff
 			try
 			{
 				mkdirSync( this.handoffDir, { recursive : true } ) ;
-				writeFileSync( join( this.handoffDir, `handoff-resume-${ this.sessionSuffix( sessionID ) }.txt` ), injection ) ;
+				writeFileSync( join( this.handoffDir, "handoff-resume.txt" ), injection ) ;
 				log( LOG_LEVEL.DEBUG, "Handoff resume dump written" ) ;
 			}
 			catch ( err )
@@ -611,7 +601,7 @@ class AutoHandoff
 			const state = this.stateFor( sid ) ;
 
 			if ( this.config.load_on_start )
-				this.injectHandoff( sid, state, output ) ;
+				this.injectHandoff( state, output ) ;
 
 			if ( ! output.messages?.length ) return ;
 
@@ -635,7 +625,7 @@ class AutoHandoff
 			{
 				const reason = `periodic (${ state.messages.length } messages)` ;
 
-				if ( this.writeHandoff( reason, state.messages, sid ) )
+				if ( this.writeHandoff( reason, state.messages ) )
 					this.flushMessages( state ) ;
 			}
 			else if ( ! this.config.save_periodic && state.messages.length > this.config.window_size )
@@ -684,7 +674,7 @@ class AutoHandoff
 				try
 				{
 					if ( state.messages.length )
-						this.writeHandoff( `dispose (${ state.messages.length } messages)`, state.messages, sessionID ) ;
+						this.writeHandoff( `dispose (${ state.messages.length } messages)`, state.messages ) ;
 
 					this.flushMessages( state ) ;
 				}

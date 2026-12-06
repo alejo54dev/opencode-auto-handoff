@@ -1,6 +1,6 @@
 # Auto Handoff — (your session is safe)
 
-![Version](https://img.shields.io/badge/version-1.1.27-blue)
+![Version](https://img.shields.io/badge/version-1.1.28-blue)
 ![License](https://img.shields.io/badge/license-AGPL%203.0-blue)
 ![OpenCode v2](https://img.shields.io/badge/OpenCode-v2-purple)
 
@@ -14,7 +14,7 @@
 
 - **Auto resurrection** — close saves, open reads. The most recent handoffs are merged into one `<handoff-resume>` user message and injected into the first request of the first session.
 
-- **Per-session isolation** — every session keeps its own buffer and dedup set, and its filename suffix keeps concurrent writes apart.
+- **Per-session isolation** — every session keeps its own buffer and dedup set, so concurrent sessions never share or overwrite a capture.
 
 - **No commands, no DB** — just `.md` files you can read, delete, or push to git.
 
@@ -39,7 +39,7 @@ The plugin registers two v2 session hooks and one process listener:
 
 1. **Injection (once, first turn):** if `load_on_start` is true and handoff files exist, the last `max_load_files` files are parsed and trimmed to the last `window_size` messages, then `injectHandoff()` unshifts a `<handoff-resume>` user message into `event.messages`. That message contains the conversation plus a prompt asking the model to synthesize a handoff summary. Only the first session to run a request consumes it.
 2. **Capture (every turn):** iterates `event.messages`, skips non-user/assistant roles, non-text parts and the injected resume, deduplicates per session (message id + consecutive role/content), sanitizes tags, and pushes clean text to that session's buffer.
-3. **Periodic write (if `save_periodic: true`):** when a session buffer reaches `window_size`, writes `.handoff/<timestamp>-<session>.md` and flushes that session's buffer. With `save_periodic: false` the buffer is trimmed to the newest `window_size` entries instead.
+3. **Periodic write (if `save_periodic: true`):** when a session buffer reaches `window_size`, writes `.handoff/<timestamp>.md` and flushes that session's buffer. With `save_periodic: false` the buffer is trimmed to the newest `window_size` entries instead.
 4. **Idle backfill:** reads the session's last stored message through `ctx.session.context()` and appends it when it has text and is not a duplicate of the last buffered message. It never writes a file by itself.
 5. **Exit / dispose:** writes every non-empty buffer (`exit` or `dispose` reason), then rotates files FIFO to `max_stored_files`.
 
@@ -54,7 +54,7 @@ flowchart TD
     E -->|"❌ No"| G["📥 Capture text parts<br/>filter + dedup per session"]
     F --> G
     G --> H{"buffer >= window_size<br/>and save_periodic?"}
-    H -->|"✅ Yes"| I["💾 Write .handoff/&lt;ts&gt;-&lt;session&gt;.md<br/>rotate FIFO, flush buffer"]
+    H -->|"✅ Yes"| I["💾 Write .handoff/&lt;ts&gt;.md<br/>rotate FIFO, flush buffer"]
     H -->|"❌ No"| J{"save_periodic false<br/>and buffer > window?"}
     J -->|"✅ Yes"| K["✂️ Keep newest window_size"]
     J -->|"❌ No"| L["⏳ next turn"]
@@ -152,11 +152,11 @@ tail -f ~/.config/opencode/auto-handoff.log
 [2026-07-05T10:50:12] [INFO]: Disposed
 ```
 
-Reasons: `periodic`, `evicted`, `exit`, `dispose`. In `debug` mode the plugin also logs runtime parts, skipped empty writes and writes `handoff-resume-<session>.txt` next to the handoffs.
+Reasons: `periodic`, `evicted`, `exit`, `dispose`. In `debug` mode the plugin also logs runtime parts, skipped empty writes and writes `handoff-resume.txt` next to the handoffs.
 
 ## 📝 Output format
 
-Each handoff is a `.md` file in `.handoff/<timestamp>-<session>.md`. The timestamp is `YYYY-MM-DD-HHMMSSmmm` and the suffix is the last 8 alphanumeric characters of the session id, which normally gives concurrent sessions distinct names. If a name already exists (same session, same millisecond), the write uses `-1`, `-2`, … instead of overwriting.
+Each handoff is a `.md` file in `.handoff/<timestamp>.md`. The timestamp is `YYYY-MM-DD-HHMMSSmmm`, so two sessions writing at the same second stay distinct. If a name already exists (same millisecond), the write uses `-1`, `-2`, … instead of overwriting.
 
 ```markdown
 # Handoff — 2026-07-03-152700123
@@ -190,4 +190,4 @@ Less is more. :)
 
 ## 📄 License
 
-AGPL-3.0 — version 1.1.27
+AGPL-3.0 — version 1.1.28
