@@ -23,7 +23,7 @@
 *	}
 *
 *	@name auto-handoff plugin.
-*	@version 1.1.28
+*	@version 1.1.29
 *	@author Alejandro Carraretto
 *	@assistant MiniMax-M3
 *	@license AGPL-3.0
@@ -73,7 +73,12 @@ const FILTER_PATTERNS =
 	/\[Old tool result/gi,
 	/▣\s*(?:DCP|Compression)[\s\S]*/gi,
 	/\[Compressed[\s\S]*/gi,
+	// V2 synthetic blocks — fallback when stored metadata is unavailable
+	/^\s*<(conversation-checkpoint|background-result|system-update|skill_content)[^>]*>[\s\S]*?(?:<\/\1[^>]*>|$)/i
 ];
+
+// Host background-job sources are runtime notices, not conversation.
+const RUNTIME_SOURCES = new Set( [ "shell", "subagent", "codemode", "image", "video" ] ) ;
 
 // Identity of the synthetic resume message injected into the request context
 const RESUME_ID = "handoff-resume" ;
@@ -101,6 +106,7 @@ interface MessageLike
 	id? : string ;
 	role : string ;
 	content : Array<{ type : string; text? : string }> ;
+	metadata? : Record<string, unknown> ;
 }
 
 // A stored session message as returned by ctx.session.context()
@@ -278,6 +284,17 @@ class AutoHandoff
 	protected isHandoffResume( msg : MessageLike ) : boolean
 	{
 		return ( msg.role == "user" && msg.id == RESUME_ID ) ;
+	}
+
+	// True if message is a synthetic runtime notice or compaction checkpoint
+	protected isRuntimeMessage( msg : MessageLike ) : boolean
+	{
+		const meta   = msg.metadata ?? {} ;
+		const source = typeof meta.source == "string" ? meta.source : "" ;
+
+		return RUNTIME_SOURCES.has( source )
+			|| typeof meta.keepID == "string"
+			|| meta.recent != null ;
 	}
 
 	// True if part is runtime-injected (non-text) — state, not conversation
@@ -610,6 +627,7 @@ class AutoHandoff
 				if ( this.isHandoffResume( msg ) ) continue ;
 				if ( this.isAlreadySeen( state, msg ) ) continue ;
 				if ( ! this.isValidRole( msg.role ) ) continue ;
+				if ( this.isRuntimeMessage( msg ) ) continue ;
 
 				const text = this.extractText( msg ) ;
 				if ( ! text ) continue ;

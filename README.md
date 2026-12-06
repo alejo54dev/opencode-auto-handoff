@@ -1,6 +1,6 @@
 # Auto Handoff — (your session is safe)
 
-![Version](https://img.shields.io/badge/version-1.1.28-blue)
+![Version](https://img.shields.io/badge/version-1.1.29-blue)
 ![License](https://img.shields.io/badge/license-AGPL%203.0-blue)
 ![OpenCode v2](https://img.shields.io/badge/OpenCode-v2-purple)
 
@@ -18,7 +18,7 @@
 
 - **No commands, no DB** — just `.md` files you can read, delete, or push to git.
 
-- **Noise-free** — non-text parts and DCP/compression tags are stripped before capture, so only conversation text is written.
+- **Noise-free** — non-text parts are ignored; synthetic V2 runtime blocks (background results, compaction checkpoints) are skipped by stored metadata, and DCP/compression tags are stripped before capture.
 
 ## 🧠 Philosophy
 
@@ -38,7 +38,7 @@ The plugin registers two v2 session hooks and one process listener:
 | cleanup (`dispose`) | Disposes both hook registrations, writes every buffered session if `save_on_exit`, removes the exit listener. Idempotent. |
 
 1. **Injection (once, first turn):** if `load_on_start` is true and handoff files exist, the last `max_load_files` files are parsed and trimmed to the last `window_size` messages, then `injectHandoff()` unshifts a `<handoff-resume>` user message into `event.messages`. That message contains the conversation plus a prompt asking the model to synthesize a handoff summary. Only the first session to run a request consumes it.
-2. **Capture (every turn):** iterates `event.messages`, skips non-user/assistant roles, non-text parts and the injected resume, deduplicates per session (message id + consecutive role/content), sanitizes tags, and pushes clean text to that session's buffer.
+2. **Capture (every turn):** iterates `event.messages`, skips non-user/assistant roles, non-text parts, the injected resume and synthetic runtime blocks (background results, compaction checkpoints), deduplicates per session (message id + consecutive role/content), sanitizes tags, and pushes clean text to that session's buffer.
 3. **Periodic write (if `save_periodic: true`):** when a session buffer reaches `window_size`, writes `.handoff/<timestamp>.md` and flushes that session's buffer. With `save_periodic: false` the buffer is trimmed to the newest `window_size` entries instead.
 4. **Idle backfill:** reads the session's last stored message through `ctx.session.context()` and appends it when it has text and is not a duplicate of the last buffered message. It never writes a file by itself.
 5. **Exit / dispose:** writes every non-empty buffer (`exit` or `dispose` reason), then rotates files FIFO to `max_stored_files`.
@@ -176,7 +176,7 @@ Messages are dumped in chronological order with a `[user]` or `[assistant]` pref
 ## 💬 Notes
 
 - **The injected resume is never captured** — it has the synthetic id `handoff-resume` and is skipped by the capture loop.
-- **Sanitization** — DCP tags, `[Tool output truncated]`, `[Old tool result]` and compression markers are stripped before writing.
+- **Sanitization** — DCP tags, `[Tool output truncated]`, `[Old tool result]`, compression markers and V2 runtime blocks (`<system-update>`, `<skill_content>`) are stripped before writing.
 - **Rotation only touches `.md`** — `.txt` debug dumps are ignored by the file listing and rotation.
 - **Seen ids survive flushes** — a message id is captured once per session even after its buffer is written and cleared.
 - **Idle does not write** — it only backfills; the file is written by the periodic cycle, eviction, exit or dispose.
@@ -190,4 +190,4 @@ Less is more. :)
 
 ## 📄 License
 
-AGPL-3.0 — version 1.1.28
+AGPL-3.0 — version 1.1.29
