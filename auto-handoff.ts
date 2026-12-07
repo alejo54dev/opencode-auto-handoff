@@ -23,7 +23,7 @@
 *	}
 *
 *	@name auto-handoff plugin.
-*	@version 1.1.23
+*	@version 1.1.24
 *	@author Alejandro Carraretto
 *	@assistant MiniMax-M3
 *	@license AGPL-3.0
@@ -297,14 +297,14 @@ class AutoHandoff
 		return [ "user", "assistant" ].includes( role ) ;
 	}
 
-	// Local timestamp as YYYY-MM-DD-HHMMSS for filenames
+	// Local timestamp as YYYY-MM-DD-HHMMSSmmm for filenames
 	protected fileTimestamp() : string
 	{
 		const utc    = new Date() ;
 		const offset = utc.getTimezoneOffset() ;
 		const local  = new Date( utc.getTime() - offset * 60 * 1000 ) ;
 
-		return local.toISOString().slice( 0, 19 ).replace( 'T', '-' ).replace( /:/g, '' ) ;
+		return local.toISOString().slice( 0, 23 ).replace( 'T', '-' ).replace( /:/g, '' ).replace( '.', '' ) ;
 	}
 
 	// Build the <handoff-resume> XML injected into context

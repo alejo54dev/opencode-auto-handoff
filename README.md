@@ -1,6 +1,6 @@
 # Auto Handoff — (your session is safe)
 
-![Version](https://img.shields.io/badge/version-1.1.23-blue)
+![Version](https://img.shields.io/badge/version-1.1.24-blue)
 ![License](https://img.shields.io/badge/license-AGPL%203.0-blue)
 ![OpenCode v1](https://img.shields.io/badge/OpenCode-v1-purple)
 
@@ -131,9 +131,9 @@ tail -f ~/.config/opencode/auto-handoff.log
 [2026-07-05T10:30:00] [INFO]: Config loaded
 [2026-07-05T10:30:01] [INFO]: Handoff loaded: 5 file(s), 20 messages
 [2026-07-05T10:30:01] [INFO]: Initialized | project: /home/user/myapp
-[2026-07-05T10:35:12] [INFO]: Handoff written: periodic (20 messages): /home/user/myapp/.handoff/2026-07-05-103512.md
+[2026-07-05T10:35:12] [INFO]: Handoff written: periodic (20 messages): /home/user/myapp/.handoff/2026-07-05-103512123.md
 [2026-07-05T10:40:23] [INFO]: Handoff injected: 20 messages, 6128 bytes
-[2026-07-05T10:50:12] [INFO]: Handoff written: dispose (3 messages): /home/user/myapp/.handoff/2026-07-05-105012.md
+[2026-07-05T10:50:12] [INFO]: Handoff written: dispose (3 messages): /home/user/myapp/.handoff/2026-07-05-105012456.md
 [2026-07-05T10:50:12] [INFO]: Disposed
 ```
 
@@ -142,7 +142,7 @@ tail -f ~/.config/opencode/auto-handoff.log
 Each handoff is a `.md` file in `.handoff/<timestamp>.md`:
 
 ```markdown
-# Handoff — 2026-07-03-152700
+# Handoff — 2026-07-03-152700456
 
 ## Reason
 periodic (21 messages)
@@ -159,6 +159,7 @@ Messages are dumped in chronological order with a `[user]` or `[assistant]` pref
 ## 💬 Notes
 
 - Injected `<handoff-resume>` is marked `synthetic: true` so OpenCode treats it as system content, not a real user turn.
+- Handoff filenames include milliseconds (`YYYY-MM-DD-HHMMSSmmm`), so files from concurrent sessions writing in the same second no longer overwrite each other.
 
 Less is more. :)
 
@@ -169,4 +170,4 @@ Less is more. :)
 
 ## 📄 License
 
-AGPL-3.0 — version 1.1.23
+AGPL-3.0 — version 1.1.24
